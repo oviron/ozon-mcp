@@ -61,6 +61,9 @@ _SESSION_COOKIES: Final[frozenset[str]] = frozenset({
     "ozonIdAuthResponseToken",
 })
 
+# How long Ozon itself keeps these cookies.
+_SESSION_COOKIE_SECONDS: Final = 365 * 24 * 3600
+
 Backend = str  # "composer" | "entrypoint" | "action"
 
 # OZON hands out tokens shaped "<ver>.<userId>.<secret>"; userId 0 means guest.
@@ -106,6 +109,7 @@ class OzonSession:
         self._http: Any = None
         self._headers: dict[str, str] = {}
         self._synced: dict[str, str] = {}
+        self._unsaved: list[dict[str, Any]] = []
         self._logging_in = False
         self._last_used = 0.0
 
@@ -144,23 +148,10 @@ class OzonSession:
         # Hidden through the challenge too: macOS can ignore the first requests
         # to hide an application that is still starting.
         with hider or nullcontext():
-            try:
-                self._playwright = sync_playwright().start()
-                self._context = self._playwright.chromium.launch_persistent_context(
-                    user_data_dir=str(self._profile),
-                    channel=settings.browser_channel,
-                    executable_path=settings.browser_executable,
-                    headless=False,
-                    args=args,
-                    locale="ru-RU",
-                    timezone_id="Europe/Moscow",
-                    viewport={"width": 1366, "height": 900},
-                )
-            except Exception:
-                # A browser that is not installed fails here, after Playwright has
-                # started; left running, it breaks every later start on this thread.
-                self._close_browser()
-                raise
+            self._open_profile(args)
+            # Before Ozon sees the profile: a refresh token works once, and the one on
+            # disk may be spent already.
+            self._save_unsaved()
             if fresh:
                 self._seed_from_state()
             self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
@@ -168,6 +159,27 @@ class OzonSession:
             self._page.goto(HOME_URL, wait_until="domcontentloaded", timeout=self._browser_ms(1.5))
             self._page.wait_for_timeout(_CHALLENGE_SETTLE_MS)  # let Variti set cookies
             return self._await_challenge()
+
+    def _open_profile(self, args: list[str]) -> None:
+        """Start the browser on the profile, without visiting anything."""
+        settings = get_settings()
+        try:
+            self._playwright = sync_playwright().start()
+            self._context = self._playwright.chromium.launch_persistent_context(
+                user_data_dir=str(self._profile),
+                channel=settings.browser_channel,
+                executable_path=settings.browser_executable,
+                headless=False,
+                args=args,
+                locale="ru-RU",
+                timezone_id="Europe/Moscow",
+                viewport={"width": 1366, "height": 900},
+            )
+        except Exception:
+            # A browser that is not installed fails here, after Playwright has
+            # started; left running, it breaks every later start on this thread.
+            self._close_browser()
+            raise
 
     def _await_challenge(self) -> str | None:
         """Return the title of a challenge page that did not clear, else None."""
@@ -315,6 +327,7 @@ class OzonSession:
             self._bootstrap()
 
     def _rebootstrap(self) -> None:
+        self.save_state()
         self._http = None
         self._close_browser()
         self._bootstrap(reason="rechallenge")
@@ -323,34 +336,67 @@ class OzonSession:
     def save_state(self) -> None:
         """Push HTTP-rotated session cookies back into the browser profile."""
         with self._lock:
-            if self._context is None or self._http is None:
+            if self._http is None:
                 return
-            jar = {c.name: c.value for c in self._http.cookies.jar}
+            jar = {c.name: c for c in self._http.cookies.jar if c.name in _SESSION_COOKIES}
             # Visiting the checkout login flow downgrades the session to a guest
             # one. Persisting that would overwrite a working login with an
             # anonymous token and silently lock the account out.
-            if jar.get("__Secure-user-id") == _GUEST_USER_ID:
+            user = jar.get("__Secure-user-id")
+            if user is not None and user.value == _GUEST_USER_ID:
                 logger.warning("session went anonymous upstream; refusing to persist it")
                 return
             rotated = [
-                {"name": name, "value": value, "domain": ".ozon.ru", "path": "/"}
-                for name, value in jar.items()
-                if name in _SESSION_COOKIES and self._synced.get(name) != value
+                {
+                    "name": name,
+                    "value": cookie.value,
+                    "domain": ".ozon.ru",
+                    "path": "/",
+                    # The browser refuses a "__Secure-" cookie that is not marked secure,
+                    # and forgets one without an expiry when it closes.
+                    "secure": True,
+                    "expires": cookie.expires or int(time.time()) + _SESSION_COOKIE_SECONDS,
+                }
+                for name, cookie in jar.items()
+                if self._synced.get(name) != cookie.value
             ]
-            if not rotated:
-                return
-            try:
-                self._context.add_cookies(rotated)
-                self._synced.update({c["name"]: str(c["value"]) for c in rotated})
-                logger.info("synced %d rotated cookie(s) into the profile", len(rotated))
-            except Exception:
-                logger.debug("cookie sync error", exc_info=True)
+            if rotated:
+                self._unsaved = rotated
+            self._save_unsaved()
+
+    def _save_unsaved(self) -> None:
+        """Write rotated cookies into the profile; keep them for the next browser if this one is gone."""
+        if not self._unsaved or self._context is None:
+            return
+        try:
+            self._context.add_cookies(self._unsaved)
+        except Exception:
+            logger.warning("could not save the rotated session into the profile", exc_info=True)
+            if self._page is not None and self._page.is_closed():
+                self._close_browser()
+            return
+        self._synced.update({c["name"]: str(c["value"]) for c in self._unsaved})
+        logger.info("synced %d rotated cookie(s) into the profile", len(self._unsaved))
+        self._unsaved = []
 
     def close(self) -> None:
         with self._lock:
             self.save_state()
+            if self._unsaved:
+                # The browser was closed under the server, and only this process
+                # knows the current tokens: without them the next start is signed out.
+                self._reopen_to_save()
             self._close_browser()
             self._http = None
+
+    def _reopen_to_save(self) -> None:
+        self._close_browser()
+        self._clear_stale_lock()
+        hider = WindowHider() if get_settings().browser_hidden else None
+        args = [*LAUNCH_ARGS, hider.switch] if hider is not None else list(LAUNCH_ARGS)
+        with hider or nullcontext(), suppress(Exception):
+            self._open_profile(args)
+            self._save_unsaved()
 
     def __enter__(self) -> Self:
         return self
